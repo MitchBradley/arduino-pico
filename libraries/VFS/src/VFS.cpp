@@ -22,6 +22,7 @@
 #include <map>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <cerrno>
 #include <FSImpl.h>
@@ -180,6 +181,164 @@ extern "C" int _fstat(int fd, struct stat *st) {
     st->st_ctim.tv_sec = s.ctime;
     st->st_ctim.tv_sec = s.ctime;
     st->st_mode = s.isDir ? S_IFDIR : S_IFREG;
+    return 0;
+}
+
+typedef void DIR;
+
+typedef struct {
+    File  dir;
+    FS*   fs;
+    char* base_path;
+    File  current;
+    bool  valid;
+} VFSDir;
+
+static std::map<DIR*, VFSDir*> dirs;
+static int dir_id = 0;
+
+static FS *pathToFSDir(const char **name) {
+    auto ret = pathToFS(name);
+    // If path is empty after stripping prefix, use root "/"
+    if (**name == '\0') {
+         *name = "/";
+    }
+    return ret;
+}
+
+extern "C" int _rmdir(const char *pathname) {
+    if (!pathname) {
+        return -1;
+    }
+
+    const char *nm = pathname;
+    auto fs = pathToFSDir(&nm);
+    if (!fs) {
+        return -1;
+    }
+
+    return fs->rmdir(nm) ? 0 : -1;
+}
+
+// Directory support for std::filesystem
+// Define minimal dirent structures for compatibility
+#ifndef DT_REG
+#    define DT_REG 8
+#    define DT_DIR 4
+#endif
+
+struct dirent {
+    char d_name[256];
+    unsigned char d_type;
+};
+
+// POSIX mkdir() for directory creation - essential for std::filesystem::create_directory()
+extern "C" int mkdir(const char *pathname, mode_t mode) {
+    (void)mode;  // Mode is ignored for VFS-based filesystems
+
+    if (!pathname) {
+        return -1;
+    }
+
+    const char *nm = pathname;
+    auto fs = pathToFSDir(&nm);
+    if (!fs) {
+        return -1;
+    }
+
+    return fs->mkdir(nm) ? 0 : -1;
+}
+
+extern "C" DIR* opendir(const char* name) {
+    if (!name) {
+        return nullptr;
+    }
+
+    const char* nm = name;
+    auto        fs = pathToFSDir(&nm);
+    if (!fs) {
+        return nullptr;
+    }
+
+    File dir = fs->open(nm, "r");
+    if (!dir) {
+        return nullptr;
+    }
+
+    VFSDir* vfs_dir    = new VFSDir;
+    vfs_dir->dir       = dir;
+    vfs_dir->fs        = fs;
+    vfs_dir->base_path = strdup(name);
+    vfs_dir->valid     = true;
+
+    DIR* dirp = (DIR*)(uintptr_t)(++dir_id);
+    dirs.insert({ dirp, vfs_dir });
+    return dirp;
+}
+
+extern "C" struct dirent* readdir(DIR* dirp) {
+    auto it = dirs.find(dirp);
+    if (it == dirs.end()) {
+        return nullptr;
+    }
+
+    VFSDir* vfs_dir = it->second;
+    if (!vfs_dir->valid) {
+        return nullptr;
+    }
+
+    File f = vfs_dir->dir.openNextFile();
+    if (!f) {
+        vfs_dir->valid = false;
+        return nullptr;
+    }
+
+    static struct dirent entry;
+    bzero(&entry, sizeof(entry));
+    strncpy(entry.d_name, f.name(), sizeof(entry.d_name) - 1);
+    entry.d_type = f.isDirectory() ? DT_DIR : DT_REG;
+    f.close();
+
+    return &entry;
+}
+
+extern "C" int closedir(DIR *dirp) {
+    auto it = dirs.find(dirp);
+    if (it == dirs.end()) {
+        return -1;
+    }
+
+    VFSDir *vfs_dir = it->second;
+    vfs_dir->dir.close();
+    free(vfs_dir->base_path);
+    delete vfs_dir;
+    dirs.erase(it);
+    return 0;
+}
+
+extern "C" void rewinddir(DIR *dirp) {
+    auto it = dirs.find(dirp);
+    if (it == dirs.end()) {
+        return;
+    }
+
+    VFSDir *vfs_dir = it->second;
+    vfs_dir->dir.rewindDirectory();
+    vfs_dir->valid = true;
+}
+
+extern "C" int statvfs(const char *name, statvfs_t *buf) {
+    auto   fs = pathToFSDir(&name);
+    FSInfo info;
+    if (!fs->info(info)) {
+        return -1;
+    }
+
+    buf->f_frsize = 1;
+    buf->f_blocks = info.totalBytes;
+    buf->f_bfree  = info.totalBytes - info.usedBytes;
+
+    buf->f_bavail = buf->f_bfree;
     return 0;
 }
 
